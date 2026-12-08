@@ -1,0 +1,1721 @@
+/**
+ * ============================================================================
+ * js/buyer.js — LUXURY BUYER PORTAL + CASHFREE PG SDK CHECKOUT & REDIRECT (V6.20.5 - LIVE)
+ * ============================================================================
+ */
+
+(function () {
+  const CFG = window.POS_CONFIG;
+  const K = CFG.STORAGE_KEYS;
+  const API = window.POS_API;
+
+  let selectedCategory = 'all';
+  let selectedDietary = 'All';
+  let cart = [];
+  let cartMode = 'Dine-In';
+  let cartPayment = 'UPI';
+  let appliedCoupon = null;
+  let dismissedNoticeSig = '';
+  let currentBannerIdx = 0;
+  let bannerAutoTimer = null;
+  let lastReceiptText = '';
+  let lastReceiptToken = '';
+  let lastReceiptOrder = null;
+
+  function normalizePhone10(p) {
+    const digits = String(p || '').replace(/\D/g, '');
+    return digits.length >= 10 ? digits.slice(-10) : digits;
+  }
+
+  function getBuyersDB() {
+    try { return JSON.parse(localStorage.getItem(K.BUYERS_DB) || '{}'); } catch (_) { return {}; }
+  }
+  function setBuyersDB(db) {
+    localStorage.setItem(K.BUYERS_DB, JSON.stringify(db));
+  }
+  function getActiveBuyer() {
+    const phone = sessionStorage.getItem(K.ACTIVE_BUYER) || localStorage.getItem(K.ACTIVE_BUYER);
+    if (!phone) return null;
+    const db = getBuyersDB();
+    if (db[phone]) return db[phone];
+    const norm = normalizePhone10(phone);
+    return Object.values(db).find(b => normalizePhone10(b.phone) === norm) || null;
+  }
+
+  function getBuyerOrders(buyer) {
+    if (!buyer) return [];
+    const target10 = normalizePhone10(buyer.phone);
+    const targetName = String(buyer.name || '').trim().toLowerCase();
+    return API.getState().orders.filter(o => {
+      const oPhone10 = normalizePhone10(o.buyerPhone);
+      if (target10 && oPhone10 && oPhone10 === target10) return true;
+      if (!oPhone10 && targetName && String(o.buyerName || '').trim().toLowerCase() === targetName) return true;
+      return false;
+    }).sort((a, b) => Number(b.token) - Number(a.token));
+  }
+
+  function renderLoyaltyStampCard(buyer) {
+    if (!buyer) {
+      return `
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-bold text-amber-900">☕ Chai Loyalty Club</span>
+          <button type="button" onclick="openBuyerLoginModal()" class="text-[11px] font-extrabold text-amber-700 underline">Sign in for stamps</button>
+        </div>
+      `;
+    }
+    const validCount = getBuyerOrders(buyer).filter(o => o.status !== 'Cancelled' && o.status !== 'Returned').length;
+    const stampsInCycle = validCount % 5;
+    const freeRewardReady = validCount > 0 && stampsInCycle === 0;
+    const dots = Array.from({ length: 5 }, (_, idx) => idx < stampsInCycle ? '☕' : '⚪').join(' ');
+
+    return `
+      <div class="flex items-center justify-between gap-2">
+        <div>
+          <div class="font-extrabold text-amber-950">☕ Loyalty Stamps: ${dots} (${stampsInCycle}/5)</div>
+          <div class="text-[10px] ${freeRewardReady ? 'text-emerald-700 font-extrabold' : 'text-stone-600'}">
+            ${freeRewardReady ? '🎉 Reward Unlocked! Ask counter for complimentary Chai treat' : `${5 - stampsInCycle} more order(s) for loyalty milestone`}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderDeliveryBoyLiveCard(order) {
+    if (!order || order.mode !== 'Delivery') return '';
+    const riderName = order.deliveryBoyName || 'Assigning Delivery Partner...';
+    const riderPhone = order.deliveryBoyPhone || '';
+    const stage = order.deliveryStage || 'Waiting for Pickup';
+    const eta = order.deliveryEta || '';
+    const cleanPhone = String(riderPhone).replace(/[^\d+]/g, '');
+
+    return `
+      <div class="mt-2 p-2.5 rounded-xl bg-sky-50 border border-sky-200 text-xs space-y-1">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <span class="font-extrabold text-sky-950">🛵 ${API.escapeHTML(riderName)}</span>
+          <span class="px-2 py-0.5 rounded-full bg-sky-700 text-white text-[10px] font-extrabold">${API.escapeHTML(stage)}</span>
+        </div>
+        <div class="flex items-center justify-between gap-2 text-[11px] text-sky-900">
+          <span>${eta ? `⏱️ ETA: <strong>${API.escapeHTML(eta)}</strong>` : '⏱️ Live dispatch status'}</span>
+          ${cleanPhone ? `
+            <div class="flex items-center gap-2">
+              <a href="tel:${API.escapeHTML(cleanPhone)}" class="underline font-bold text-sky-800">📞 Call</a>
+              <a href="https://wa.me/${API.escapeHTML(cleanPhone.replace(/^\+/, ''))}" target="_blank" rel="noopener" class="underline font-bold text-emerald-700">💬 WhatsApp</a>
+            </div>
+          ` : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderOrderStepper(status, order = null) {
+    if (status === 'Cancelled' || status === 'Returned') {
+      return `<div class="text-[11px] font-extrabold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1">❌ Order ${API.escapeHTML(status)}</div>`;
+    }
+    const isDel = order && order.mode === 'Delivery';
+    const steps = isDel
+      ? [
+          { key: 'Waiting for Pickup', label: 'Placed' },
+          { key: 'Pickup Done', label: 'Pickup Done' },
+          { key: 'On the Way', label: 'On the Way' },
+          { key: 'Nearby Your Location', label: 'Nearby' },
+          { key: 'Delivered', label: 'Delivered' }
+        ]
+      : [
+          { key: 'Pending', label: 'Placed' },
+          { key: 'Preparing', label: 'Preparing' },
+          { key: 'Ready', label: 'Ready' },
+          { key: 'Completed', label: 'Served' }
+        ];
+
+    let activeIdx = 0;
+    if (isDel) {
+      const stg = String(order.deliveryStage || '').toLowerCase();
+      if (status === 'Delivered' || stg === 'delivered') activeIdx = 4;
+      else if (stg.includes('nearby')) activeIdx = 3;
+      else if (stg.includes('on the way')) activeIdx = 2;
+      else if (stg.includes('pickup done')) activeIdx = 1;
+      else if (status === 'Out for Delivery') activeIdx = 2;
+    } else {
+      if (status === 'Preparing') activeIdx = 1;
+      else if (status === 'Ready' || status === 'Out for Delivery') activeIdx = 2;
+      else if (status === 'Completed' || status === 'Delivered') activeIdx = 3;
+    }
+
+    return `
+      <div class="grid grid-cols-4 sm:grid-cols-5 gap-1 pt-1.5">
+        ${steps.map((s, idx) => {
+          const isCurrent = idx === activeIdx && activeIdx < 3;
+          const done = idx <= activeIdx;
+          return `
+            <div class="space-y-1">
+              <div class="flex items-center gap-1">
+                <span class="w-2 h-2 rounded-full shrink-0 transition-transform ${done ? 'bg-emerald-500' : 'bg-stone-300'} ${isCurrent ? 'animate-pulse scale-110 ring-2 ring-emerald-300' : ''}"></span>
+                <div class="h-1.5 flex-1 rounded-full transition-all duration-300 ${done ? 'bg-emerald-500' : 'bg-stone-200'} ${isCurrent ? 'animate-pulse' : ''}"></div>
+              </div>
+              <div class="text-[9px] font-bold text-center ${isCurrent ? 'text-emerald-700 font-extrabold' : (done ? 'text-emerald-800' : 'text-stone-400')}">${s.label}</div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  window.forceBuyerSync = async function () {
+    await API.pullFromCloud('syncBuyer');
+    showToast('✅ Menu & Status synced with Sheet!', 'success');
+  };
+
+  function renderDynamicHeaderAndBanners() {
+    const st = API.getState();
+    const h = st.settings.header_cms || {};
+    const wait = st.settings.wait_settings || { estimate: '10–15 mins', highRush: false };
+
+    const cafeName = h.cafeName || 'DAILY2KART';
+    document.title = `${cafeName} — Order Online & Live Token Tracker`;
+    document.getElementById('buyer-header-name').textContent = cafeName;
+
+    const logoBox = document.getElementById('buyer-header-logo');
+    const logoUrl = API.normalizeGPhotoUrl(h.logoUrl);
+    if (API.isImageUrl(logoUrl)) {
+      logoBox.innerHTML = `<img referrerpolicy="no-referrer" src="${API.escapeHTML(logoUrl)}" alt="${API.escapeHTML(cafeName)}" class="img-fit-square" onerror="this.outerHTML='☕'" />`;
+    } else {
+      logoBox.textContent = '☕';
+    }
+
+    const waitEst = wait.estimate || '10–15 mins';
+    document.getElementById('buyer-header-subline').innerHTML = `
+      ${h.tagline ? `<span class="hidden md:inline truncate">${API.escapeHTML(h.tagline)} •</span>` : ''}
+      <span>Est. Wait: <strong class="text-amber-300">${API.escapeHTML(waitEst)}</strong></span>
+      ${wait.highRush ? `<span class="px-1.5 py-0.5 rounded bg-rose-500/30 text-rose-200 border border-rose-400/40 text-[10px] font-extrabold animate-pulse">🔥 HIGH RUSH</span>` : ''}
+    `;
+
+    const activeBanners = (h.banners || []).filter(b => b.active !== false && (b.title || b.imageUrl));
+    const carousel = document.getElementById('buyer-hero-carousel');
+    if (!activeBanners.length) { carousel.classList.add('hidden'); return; }
+
+    carousel.classList.remove('hidden');
+    if (currentBannerIdx >= activeBanners.length) currentBannerIdx = 0;
+    const slide = activeBanners[currentBannerIdx];
+    const imgUrl = API.normalizeGPhotoUrl(slide.imageUrl);
+
+    carousel.innerHTML = `
+      <div class="relative hero-banner-frame w-full bg-gradient-to-r from-[#2c1810] via-[#4a2515] to-[#78350f] banner-slide-anim">
+        ${API.isImageUrl(imgUrl) ? `
+          <img referrerpolicy="no-referrer" src="${API.escapeHTML(imgUrl)}" alt="${API.escapeHTML(slide.title)}" class="hero-banner-img opacity-80" onerror="this.style.display='none'" />
+          <div class="absolute inset-0 bg-gradient-to-r from-black/75 via-black/45 to-transparent"></div>
+        ` : ''}
+        <div class="absolute inset-0 p-5 sm:p-8 flex flex-col justify-center max-w-2xl text-white space-y-1.5">
+          <span class="inline-block w-fit px-2.5 py-0.5 rounded-full bg-amber-400 text-stone-950 text-[10px] font-extrabold uppercase tracking-wider">Featured</span>
+          <h2 class="text-lg sm:text-2xl md:text-3xl font-extrabold leading-tight drop-shadow">${API.escapeHTML(slide.title)}</h2>
+          ${slide.subtitle ? `<p class="text-xs sm:text-sm text-amber-100/90 line-clamp-2">${API.escapeHTML(slide.subtitle)}</p>` : ''}
+        </div>
+        ${activeBanners.length > 1 ? `
+          <div class="absolute bottom-3 right-4 flex items-center gap-1.5">
+            ${activeBanners.map((_, i) => `
+              <button type="button" onclick="setBannerSlide(${i})" class="h-2 rounded-full transition-all ${i === currentBannerIdx ? 'w-6 bg-amber-400' : 'w-2 bg-white/50'}"></button>
+            `).join('')}
+          </div>
+        ` : ''}
+      </div>
+    `;
+
+    if (bannerAutoTimer) clearInterval(bannerAutoTimer);
+    if (activeBanners.length > 1) {
+      bannerAutoTimer = setInterval(() => {
+        currentBannerIdx = (currentBannerIdx + 1) % activeBanners.length;
+        renderDynamicHeaderAndBanners();
+      }, 5000);
+    }
+  }
+
+  window.setBannerSlide = function (idx) { currentBannerIdx = idx; renderDynamicHeaderAndBanners(); };
+
+  function renderDynamicFooter() {
+    const st = API.getState();
+    const h = st.settings.header_cms || {};
+    const f = st.settings.footer_cms || {};
+    const cafeName = h.cafeName || 'DAILY2KART';
+
+    document.getElementById('footer-brand-title').textContent = cafeName;
+    document.getElementById('footer-copyright-name').textContent = cafeName;
+    document.getElementById('footer-location-text').textContent = f.locationText || 'Main Market Road';
+    document.getElementById('footer-hours-text').textContent = f.hours ? `🕒 ${f.hours}` : '';
+
+    const mapBtn = document.getElementById('footer-map-link');
+    if (f.mapLink) { mapBtn.href = f.mapLink; mapBtn.classList.remove('hidden'); }
+    else mapBtn.classList.add('hidden');
+
+    document.getElementById('footer-phone-line').innerHTML = f.phone ? `📞 <a href="tel:${API.escapeHTML(f.phone)}" class="hover:underline">${API.escapeHTML(f.phone)}</a>` : '';
+    document.getElementById('footer-whatsapp-line').innerHTML = f.whatsapp ? `💬 <span>WhatsApp: ${API.escapeHTML(f.whatsapp)}</span>` : '';
+    document.getElementById('footer-email-line').innerHTML = f.email ? `✉️ <a href="mailto:${API.escapeHTML(f.email)}" class="hover:underline">${API.escapeHTML(f.email)}</a>` : '';
+  }
+
+  window.openPolicyModal = function (policyKey) {
+    const f = API.getState().settings.footer_cms || {};
+    const titles = { returnPolicy: '↩️ Return & Refund Policy', termsConditions: '📜 Terms & Conditions', deliveryPolicy: '🛵 Delivery Policy' };
+    document.getElementById('policy-modal-title').textContent = titles[policyKey] || 'Policy';
+    document.getElementById('policy-modal-body').textContent = f[policyKey] || 'Details will be updated soon by the store admin.';
+    openModal('modal-policy');
+  };
+
+  function renderPinnedNoticeBanner() {
+    const notice = API.getState().settings.pinned_notice || {};
+    const wrapper = document.getElementById('buyer-pinned-banner-wrapper');
+    const sig = `${notice.tone}::${notice.text}`;
+
+    if (!notice.active || !String(notice.text || '').trim()) { wrapper.classList.add('hidden'); return; }
+    if (notice.tone !== 'Alert / Delay' && dismissedNoticeSig === sig) { wrapper.classList.add('hidden'); return; }
+
+    const toneCls = notice.tone === 'Offer / Promo' ? 'bg-emerald-600 text-white border-emerald-700' :
+                    notice.tone === 'Alert / Delay' ? 'bg-rose-600 text-white border-rose-700' :
+                    'bg-sky-600 text-white border-sky-700';
+
+    wrapper.className = `border-b ${toneCls}`;
+    wrapper.innerHTML = `
+      <div class="max-w-7xl mx-auto px-3 sm:px-6 py-2 flex items-center justify-between gap-3">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="px-2 py-0.5 rounded bg-black/20 text-[10px] font-extrabold uppercase shrink-0">📌 ${API.escapeHTML(notice.tone || 'Info')}</span>
+          <p class="text-xs sm:text-sm font-semibold truncate sm:whitespace-normal">${API.escapeHTML(notice.text)}</p>
+        </div>
+        ${notice.tone !== 'Alert / Delay' ? `<button onclick="dismissNoticeBanner()" class="w-6 h-6 rounded bg-black/15 hover:bg-black/25 text-xs font-bold shrink-0">✕</button>` : ''}
+      </div>
+    `;
+  }
+
+  window.dismissNoticeBanner = function () {
+    const n = API.getState().settings.pinned_notice || {};
+    dismissedNoticeSig = `${n.tone}::${n.text}`;
+    renderPinnedNoticeBanner();
+  };
+
+  function renderPersonalPin() {
+    const data = JSON.parse(localStorage.getItem(K.PERSONAL_PIN) || 'null');
+    const box = document.getElementById('buyer-personal-pin-display');
+    if (!data || (!data.token && !data.note)) {
+      box.innerHTML = `<span class="text-xs text-stone-400">No token pinned yet. Place an order or click <strong>Edit Pin</strong>.</span>`;
+      return;
+    }
+    const order = data.token ? API.getState().orders.find(o => String(o.token) === String(data.token)) : null;
+    box.innerHTML = `
+      <div class="min-w-0 flex-1 space-y-1">
+        <div class="flex items-center gap-2 flex-wrap">
+          ${data.token ? `<span class="font-mono font-extrabold text-sm text-stone-900">Token #${API.escapeHTML(data.token)}</span>` : ''}
+          ${order ? renderStatusPill(order.status) : ''}
+        </div>
+        ${data.note ? `<p class="text-xs text-stone-600 truncate">📝 ${API.escapeHTML(data.note)}</p>` : ''}
+        ${order ? renderOrderStepper(order.status, order) : ''}
+        ${order ? renderDeliveryBoyLiveCard(order) : ''}
+      </div>
+      ${data.token ? `<button onclick="quickTrackToken(${Number(data.token)})" class="px-2.5 py-1.5 rounded-lg bg-white border border-stone-200 text-[11px] font-bold shrink-0">Track</button>` : ''}
+    `;
+  }
+
+  window.openPersonalPinModal = function () {
+    const data = JSON.parse(localStorage.getItem(K.PERSONAL_PIN) || '{"token":"","note":""}');
+    document.getElementById('personal-pin-token-input').value = data.token || '';
+    document.getElementById('personal-pin-note-input').value = data.note || '';
+    openModal('modal-personal-pin');
+  };
+
+  window.savePersonalPin = function () {
+    const token = document.getElementById('personal-pin-token-input').value.trim();
+    const note = document.getElementById('personal-pin-note-input').value.trim();
+    localStorage.setItem(K.PERSONAL_PIN, JSON.stringify({ token, note }));
+    closeModal('modal-personal-pin');
+    renderPersonalPin();
+    showToast('Token & note pinned!', 'success');
+  };
+
+  window.clearPersonalPin = function () {
+    localStorage.removeItem(K.PERSONAL_PIN);
+    closeModal('modal-personal-pin');
+    renderPersonalPin();
+  };
+
+  function rememberToken(t) {
+    let arr = JSON.parse(localStorage.getItem(K.RECENT_TOKENS) || '[]');
+    arr = [Number(t), ...arr.filter(x => Number(x) !== Number(t))].slice(0, 5);
+    localStorage.setItem(K.RECENT_TOKENS, JSON.stringify(arr));
+    renderRecentTokenChips();
+  }
+
+  function renderRecentTokenChips() {
+    const arr = JSON.parse(localStorage.getItem(K.RECENT_TOKENS) || '[]');
+    const el = document.getElementById('recent-tokens-chips');
+    if (!arr.length) { el.innerHTML = ''; return; }
+    el.innerHTML = `<span class="text-[11px] text-stone-400">Recent:</span>` + arr.map(t => `
+      <button onclick="quickTrackToken(${t})" class="px-2 py-0.5 rounded-lg bg-stone-100 hover:bg-amber-100 font-mono text-xs font-bold">#${t}</button>
+    `).join('');
+  }
+
+  window.quickTrackToken = function (t) { document.getElementById('token-lookup-input').value = t; lookupToken(); };
+
+  window.lookupToken = function () {
+    const raw = document.getElementById('token-lookup-input').value.trim();
+    const box = document.getElementById('token-lookup-result');
+    if (!raw) { box.classList.add('hidden'); return; }
+
+    const matches = API.getState().orders.filter(o => String(o.token) === String(raw));
+    const order = matches[matches.length - 1];
+    box.classList.remove('hidden');
+
+    if (!order) {
+      box.innerHTML = `<div class="p-3 rounded-xl bg-stone-100 text-xs text-stone-600">No active order found for <strong>Token #${API.escapeHTML(raw)}</strong>.</div>`;
+      return;
+    }
+
+    rememberToken(order.token);
+    box.innerHTML = `
+      <div class="p-3.5 rounded-xl border ${order.status === 'Ready' ? 'bg-emerald-50 border-emerald-300' : 'bg-amber-50/70 border-amber-200'} space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="font-mono font-extrabold text-base">Token #${order.token}</span>
+            ${renderStatusPill(order.status)}
+            <span class="text-[11px] px-2 py-0.5 rounded bg-white border border-stone-200 font-semibold">${API.escapeHTML(order.mode)}</span>
+          </div>
+          <button onclick="document.getElementById('token-lookup-result').classList.add('hidden')" class="text-xs text-stone-400">✕</button>
+        </div>
+        <p class="text-xs text-stone-700">${API.escapeHTML((order.items || []).map(i => `${i.qty}× ${i.name}`).join(', '))}</p>
+        ${renderOrderStepper(order.status, order)}
+        ${order.status === 'Ready' ? `<div class="text-xs font-extrabold text-emerald-800">🔔 Your order is READY for pickup!</div>` : ''}
+        ${renderDeliveryBoyLiveCard(order)}
+        ${order.status === 'Cancelled' && order.cancelReason ? `<div class="text-xs font-semibold text-rose-700">❌ ${API.escapeHTML(order.cancelReason)}</div>` : ''}
+      </div>
+    `;
+  };
+
+  let activeComboOffer = null;
+
+  function renderSignatureCombos() {
+    const st = API.getState();
+    const items = st.items || [];
+    const row = document.getElementById('signature-combos-row');
+    if (!row) return;
+
+    const configured = Array.isArray(st.settings.signature_pairings) ? st.settings.signature_pairings : [];
+    const activePairs = configured.filter(p => p && p.active !== false && Array.isArray(p.itemIds) && p.itemIds.length >= 2);
+    const stripWrapper = row.parentElement;
+
+    if (!activePairs.length) {
+      if (stripWrapper) stripWrapper.classList.add('hidden');
+      return;
+    }
+    if (stripWrapper) stripWrapper.classList.remove('hidden');
+
+    row.innerHTML = activePairs.map(p => {
+      const resolved = p.itemIds.map(id => items.find(i => String(i.id) === String(id))).filter(Boolean);
+      if (resolved.length < 2) return '';
+      const regSum = resolved.reduce((s, i) => s + Number(i.price || 0), 0);
+      const customPrice = Number(p.comboPrice || 0);
+      const finalPrice = (customPrice > 0 && customPrice < regSum) ? customPrice : regSum;
+      const savings = Math.max(0, regSum - finalPrice);
+      const soldOut = resolved.some(i => i.stock === 'sold_out');
+
+      return `
+        <button type="button" ${soldOut ? 'disabled' : ''} onclick="addSignatureCombo('${API.escapeHTML(String(p.id))}')"
+          class="px-3.5 py-2 rounded-xl border text-xs font-bold whitespace-nowrap transition flex items-center gap-2 shrink-0 ${soldOut ? 'bg-stone-100 text-stone-400 border-stone-200 cursor-not-allowed' : 'bg-white hover:bg-amber-50 active:scale-95 border-amber-300 text-stone-900 shadow-sm'}">
+          ${(() => {
+            const pPhotos = API.parseItemPhotos(p.photo1 || p.photo2 || '');
+            const firstP = pPhotos[0] || '';
+            return API.isImageUrl(firstP)
+              ? `<img referrerpolicy="no-referrer" src="${API.escapeHTML(firstP)}" alt="" class="w-5 h-5 rounded-md object-cover shrink-0 border border-amber-200" onerror="this.remove()" />`
+              : '';
+          })()}
+          <span>${API.escapeHTML(p.title)}</span>
+          ${savings > 0 ? `<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">Save ₹${savings}</span>` : ''}
+          <span class="font-mono text-amber-800">₹${finalPrice}</span>
+          ${soldOut ? `<span class="text-[10px] text-rose-600 font-extrabold">(Out)</span>` : ''}
+        </button>
+      `;
+    }).join('');
+  }
+
+  window.addSignatureCombo = function (pairId) {
+    const st = API.getState();
+    const pairings = Array.isArray(st.settings.signature_pairings) ? st.settings.signature_pairings : [];
+    const combo = pairings.find(p => String(p.id) === String(pairId));
+    if (!combo) return;
+
+    const resolved = (combo.itemIds || []).map(id => st.items.find(i => String(i.id) === String(id))).filter(Boolean);
+    if (resolved.length < 2 || resolved.some(i => i.stock === 'sold_out')) {
+      showToast('One or more items in this combo are currently sold out', 'error');
+      return;
+    }
+
+    resolved.forEach(it => addToCart(it.id, true));
+
+    const regSum = resolved.reduce((s, it) => s + Number(it.price || 0), 0);
+    const customPrice = Number(combo.comboPrice || 0);
+    const savings = (customPrice > 0 && customPrice < regSum) ? Number((regSum - customPrice).toFixed(2)) : 0;
+    if (savings > 0) {
+      activeComboOffer = { title: combo.title, itemIds: combo.itemIds.map(String), savings };
+    }
+
+    renderBuyerMenu();
+    renderCart();
+    showToast(savings > 0 ? `${combo.title} added (₹${savings} combo savings applied)!` : `${combo.title} added to tray!`, 'success');
+  };
+
+  function renderDietaryFilters() {
+    const buyer = getActiveBuyer();
+    const pills = buyer ? ['All', 'Favorites', 'Veg', 'Non-Veg', 'Egg', 'Bestseller', 'Spicy'] : ['All', 'Veg', 'Non-Veg', 'Egg', 'Bestseller', 'Spicy'];
+    document.getElementById('buyer-dietary-filters').innerHTML = pills.map(p => `
+      <button onclick="setDietaryFilter('${p}')" class="px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap ${selectedDietary === p ? 'bg-stone-900 text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'}">
+        ${p === 'Favorites' ? '❤️ Favorites' : p}
+      </button>
+    `).join('');
+  }
+
+  window.setDietaryFilter = function (tag) { selectedDietary = tag; renderDietaryFilters(); renderBuyerMenu(); };
+
+  function renderCategoryTabs() {
+    const cats = API.getState().categories.filter(c => c.visible !== false).sort((a, b) => Number(a.order) - Number(b.order));
+    if (selectedCategory !== 'all' && !cats.some(c => String(c.id) === String(selectedCategory))) selectedCategory = 'all';
+
+    document.getElementById('buyer-category-tabs').innerHTML = `
+      <button onclick="setCategoryFilter('all')" class="px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap ${selectedCategory === 'all' ? 'bg-amber-600 text-white shadow-sm' : 'bg-stone-100 text-stone-700'}">🍽️ All Items</button>
+    ` + cats.map(c => `
+      <button onclick="setCategoryFilter('${API.escapeHTML(String(c.id))}')" class="px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap ${String(selectedCategory) === String(c.id) ? 'bg-amber-600 text-white shadow-sm' : 'bg-stone-100 text-stone-700'}">${API.escapeHTML(c.emoji)} ${API.escapeHTML(c.name)}</button>
+    `).join('');
+  }
+
+  window.setCategoryFilter = function (catId) { selectedCategory = catId; renderCategoryTabs(); renderBuyerMenu(); };
+
+  const itemSlideIndexMap = {};
+  let touchStartX = 0;
+
+  function getTagBadgeStyle(tag) {
+    const t = String(tag || 'Veg').toLowerCase();
+    if (t === 'veg') return 'bg-emerald-600/95 text-white border-emerald-400/50';
+    if (t === 'non-veg') return 'bg-rose-600/95 text-white border-rose-400/50';
+    if (t === 'spicy') return 'bg-orange-600/95 text-white border-orange-400/50';
+    return 'bg-amber-500/95 text-stone-950 border-amber-300/60';
+  }
+
+  window.stepProductCardPhoto = function (itemId, delta, e) {
+    if (e) e.stopPropagation();
+    const item = API.getState().items.find(i => String(i.id) === String(itemId));
+    if (!item) return;
+    const photos = API.parseItemPhotos(item.icon);
+    if (photos.length <= 1) return;
+    const cur = itemSlideIndexMap[itemId] || 0;
+    itemSlideIndexMap[itemId] = (cur + delta + photos.length) % photos.length;
+    renderBuyerMenu();
+  };
+
+  window.setProductCardPhoto = function (itemId, idx, e) {
+    if (e) e.stopPropagation();
+    itemSlideIndexMap[itemId] = idx;
+    renderBuyerMenu();
+  };
+
+  window.handleCardTouchStart = function (e) {
+    if (e && e.touches && e.touches[0]) touchStartX = e.touches[0].clientX;
+  };
+
+  window.handleCardTouchEnd = function (itemId, e) {
+    if (!e || !e.changedTouches || !e.changedTouches[0]) return;
+    const dx = e.changedTouches[0].clientX - touchStartX;
+    if (Math.abs(dx) > 32) {
+      stepProductCardPhoto(itemId, dx < 0 ? 1 : -1, e);
+    }
+  };
+
+  window.openProductGalleryModal = function (itemId) {
+    const item = API.getState().items.find(i => String(i.id) === String(itemId));
+    if (!item) return;
+    const photos = API.parseItemPhotos(item.icon);
+    if (!photos.length || !API.isImageUrl(photos[0])) return;
+    const idx = Math.min(itemSlideIndexMap[itemId] || 0, photos.length - 1);
+    document.getElementById('gallery-modal-title').textContent = item.name;
+    document.getElementById('gallery-modal-sub').textContent = `₹${item.price} • ${item.tag || 'Veg'}${item.desc ? ' • ' + item.desc : ''}`;
+    document.getElementById('gallery-modal-stage').innerHTML = `
+      <img referrerpolicy="no-referrer" src="${API.escapeHTML(photos[idx])}" alt="${API.escapeHTML(item.name)}" class="w-full h-full object-cover object-center" />
+    `;
+    document.getElementById('gallery-modal-thumbs').innerHTML = photos.length > 1
+      ? photos.map((u, i) => `
+          <button type="button" onclick="itemSlideIndexMap['${API.escapeHTML(String(item.id))}']=${i}; openProductGalleryModal('${API.escapeHTML(String(item.id))}')"
+            class="w-14 h-11 rounded-xl overflow-hidden border-2 ${i === idx ? 'border-amber-500 ring-2 ring-amber-200' : 'border-stone-200 opacity-70'}">
+            <img referrerpolicy="no-referrer" src="${API.escapeHTML(u)}" class="w-full h-full object-cover" />
+          </button>
+        `).join('')
+      : '';
+    openModal('modal-product-gallery');
+  };
+
+  window.renderBuyerMenu = function () {
+    const st = API.getState();
+    const hiddenCatIds = new Set(st.categories.filter(c => c.visible === false).map(c => String(c.id).trim()));
+    const q = (document.getElementById('buyer-search-input').value || '').trim().toLowerCase();
+    const buyer = getActiveBuyer();
+    const favSet = new Set((buyer?.favorites || []).map(String));
+    const ratings = st.settings.item_ratings || {};
+
+    const items = st.items.filter(item => {
+      const catIdStr = String(item.categoryId || '').trim();
+      if (hiddenCatIds.has(catIdStr)) return false;
+      if (selectedCategory !== 'all' && catIdStr !== String(selectedCategory).trim()) return false;
+      if (selectedDietary === 'Favorites' && !favSet.has(String(item.id))) return false;
+      if (selectedDietary !== 'All' && selectedDietary !== 'Favorites' && item.tag !== selectedDietary) return false;
+      if (q && !item.name.toLowerCase().includes(q) && !(item.desc || '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    const grid = document.getElementById('buyer-menu-grid');
+    if (!items.length) {
+      grid.innerHTML = `<div class="col-span-2 xl:col-span-3 bg-white rounded-2xl border border-stone-200 p-10 text-center text-xs text-stone-500">No items match your current filter.</div>`;
+      return;
+    }
+
+    grid.innerHTML = items.map(item => {
+      const isSoldOut = item.stock === 'sold_out';
+      const isLow = item.stock === 'low_stock';
+      const inCart = cart.find(c => String(c.itemId) === String(item.id));
+      const isFav = favSet.has(String(item.id));
+      const photos = API.parseItemPhotos(item.icon);
+      const activeSlide = Math.min(itemSlideIndexMap[item.id] || 0, Math.max(0, photos.length - 1));
+      const activeMedia = photos[activeSlide] || '🍽️';
+      const hasMulti = photos.length > 1;
+      const rObj = ratings[item.id];
+      const avgRating = rObj && rObj.count > 0 ? (Number(rObj.sum) / Number(rObj.count)).toFixed(1) : null;
+      const cleanName = String(item.name || '').trim();
+      const cleanDesc = String(item.desc || '').trim();
+      const showDesc = cleanDesc && cleanDesc.toLowerCase() !== cleanName.toLowerCase() && cleanDesc.toLowerCase() !== (cleanName + ' sweet').toLowerCase();
+      const tagStyle = getTagBadgeStyle(item.tag);
+
+      return `
+        <div class="bg-white rounded-2xl border ${isSoldOut ? 'border-stone-200 opacity-75' : 'border-stone-200/90 hover:border-amber-400'} p-2.5 sm:p-3.5 shadow-sm flex flex-col justify-between gap-2.5">
+          <div class="space-y-2">
+            <!-- Top 4:3 Media Box with 3-Photo Carousel, Swipe, Floating Tag & Heart -->
+            <div onclick="openProductGalleryModal('${item.id}')"
+              ontouchstart="handleCardTouchStart(event)"
+              ontouchend="handleCardTouchEnd('${item.id}', event)"
+              class="relative w-full aspect-[4/3] rounded-xl bg-amber-50/90 border border-amber-200/60 overflow-hidden flex items-center justify-center text-3xl sm:text-4xl ${API.isImageUrl(activeMedia) ? 'cursor-zoom-in' : ''}">
+              ${API.isImageUrl(activeMedia)
+                ? `<img referrerpolicy="no-referrer" loading="lazy" src="${API.escapeHTML(activeMedia)}" alt="${API.escapeHTML(cleanName)}" class="w-full h-full object-cover object-center transition-opacity duration-200" onerror="this.outerHTML='🍽️'" />`
+                : `<span>${API.escapeHTML(activeMedia)}</span>`}
+
+              <div class="absolute top-1.5 left-1.5 flex items-center gap-1 flex-wrap max-w-[75%]">
+                <span class="px-1.5 py-0.5 rounded-md border text-[9px] sm:text-[10px] font-extrabold shadow-sm ${tagStyle}">${API.escapeHTML(item.tag || 'Veg')}</span>
+                ${avgRating ? `<span class="px-1.5 py-0.5 rounded-md bg-stone-900/85 text-amber-300 text-[9px] sm:text-[10px] font-extrabold">★ ${avgRating}</span>` : ''}
+              </div>
+
+              <button type="button" onclick="event.stopPropagation(); toggleFavorite('${item.id}')" aria-label="Favorite"
+                class="absolute top-1.5 right-1.5 w-7 h-7 rounded-full bg-white/95 hover:bg-white border border-stone-200/90 shadow-sm flex items-center justify-center text-xs transition active:scale-90">${isFav ? '❤️' : '🤍'}</button>
+
+              ${hasMulti ? `
+                <button type="button" onclick="stepProductCardPhoto('${item.id}', -1, event)" aria-label="Previous photo"
+                  class="absolute left-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-black/50 hover:bg-black/70 text-white text-xs font-extrabold flex items-center justify-center">‹</button>
+                <button type="button" onclick="stepProductCardPhoto('${item.id}', 1, event)" aria-label="Next photo"
+                  class="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-black/50 hover:bg-black/70 text-white text-xs font-extrabold flex items-center justify-center">›</button>
+                <div class="absolute bottom-1.5 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/45">
+                  ${photos.map((_, idx) => `
+                    <button type="button" onclick="setProductCardPhoto('${item.id}', ${idx}, event)"
+                      class="h-1.5 rounded-full transition-all ${idx === activeSlide ? 'w-3.5 bg-amber-400' : 'w-1.5 bg-white/70'}"></button>
+                  `).join('')}
+                </div>
+              ` : ''}
+
+              ${isSoldOut ? `<div class="absolute inset-0 bg-stone-950/55 flex items-center justify-center"><span class="px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[10px] font-extrabold uppercase tracking-wider">Sold Out</span></div>` : ''}
+            </div>
+
+            <!-- Title & Non-Duplicate Description -->
+            <div class="space-y-0.5 min-w-0">
+              <h3 class="font-bold text-xs sm:text-sm text-stone-900 leading-snug line-clamp-2">${API.escapeHTML(cleanName)}</h3>
+              ${isLow && !isSoldOut ? `<div class="text-[10px] font-bold text-amber-700">⚠️ Only a few left</div>` : ''}
+              ${showDesc ? `<p class="text-[11px] text-stone-500 line-clamp-2 leading-tight">${API.escapeHTML(cleanDesc)}</p>` : ''}
+            </div>
+          </div>
+
+          <!-- Bottom Price + Thumb-Friendly + Add / Stepper -->
+          <div class="flex items-center justify-between gap-1.5 pt-2 border-t border-stone-100">
+            <span class="font-mono font-extrabold text-sm sm:text-base text-stone-900">₹${item.price}</span>
+            ${isSoldOut ? `<span class="px-2.5 py-1 rounded-lg bg-stone-100 text-stone-400 text-[10px] font-bold">Sold Out</span>` :
+              inCart ? `
+                <div class="inline-flex items-center gap-1.5 bg-amber-50 border border-amber-400 rounded-xl px-1.5 py-1">
+                  <button type="button" onclick="updateCartQty('${item.id}', -1)" class="w-6 h-6 rounded-lg bg-white border border-amber-200 font-extrabold text-xs shadow-sm active:scale-90">−</button>
+                  <span class="font-mono font-extrabold text-xs min-w-[14px] text-center">${inCart.qty}</span>
+                  <button type="button" onclick="updateCartQty('${item.id}', 1)" class="w-6 h-6 rounded-lg bg-amber-600 text-white font-extrabold text-xs shadow-sm active:scale-90">+</button>
+                </div>
+              ` : `
+                <button type="button" onclick="addToCart('${item.id}')" class="px-3 sm:px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 active:scale-95 text-white text-xs font-extrabold shadow-sm transition">+ Add</button>
+              `}
+          </div>
+        </div>
+      `;
+    }).join('');
+  };
+
+  window.addToCart = function (itemId, silent = false) {
+    const item = API.getState().items.find(i => String(i.id) === String(itemId));
+    if (!item || item.stock === 'sold_out') return;
+    const ex = cart.find(c => String(c.itemId) === String(itemId));
+    if (ex) ex.qty += 1;
+    else cart.push({ itemId: item.id, name: item.name, price: Number(item.price), qty: 1 });
+    if (!silent) { renderBuyerMenu(); renderCart(); }
+  };
+
+  window.updateCartQty = function (itemId, delta) {
+    const idx = cart.findIndex(c => String(c.itemId) === String(itemId));
+    if (idx === -1) return;
+    cart[idx].qty += delta;
+    if (cart[idx].qty <= 0) cart.splice(idx, 1);
+    renderBuyerMenu();
+    renderCart();
+  };
+
+  window.clearCart = function () { cart = []; appliedCoupon = null; activeComboOffer = null; document.getElementById('cart-coupon-status').classList.add('hidden'); renderBuyerMenu(); renderCart(); };
+
+  window.setCartMode = function (mode) {
+    cartMode = mode;
+    ['Dine-In', 'Takeaway', 'Delivery'].forEach(m => {
+      document.getElementById(`mode-${m}`).className = m === mode
+        ? 'py-1.5 rounded-lg text-xs font-bold transition bg-white text-stone-900 shadow-sm'
+        : 'py-1.5 rounded-lg text-xs font-bold transition text-stone-600';
+    });
+    document.getElementById('cart-table-wrapper').classList.toggle('hidden', mode !== 'Dine-In');
+    document.getElementById('cart-address-wrapper').classList.toggle('hidden', mode !== 'Delivery');
+    renderCart();
+  };
+
+  function syncPaymentMethodsVisibility() {
+    const pm = API.getState().settings.buyer_payment_methods || { upi: true, cash: true };
+    const allowed = {
+      UPI: true,
+      Cash: pm.cash !== false
+    };
+
+    const cashBtn = document.getElementById('pay-Cash');
+    const upiBtn = document.getElementById('pay-UPI');
+    if (upiBtn) upiBtn.classList.remove('hidden');
+    if (cashBtn) cashBtn.classList.toggle('hidden', !allowed.Cash);
+
+    const visibleCount = 1 + (allowed.Cash ? 1 : 0);
+    const parentGrid = upiBtn ? upiBtn.parentElement : null;
+    if (parentGrid) {
+      parentGrid.className = visibleCount === 1
+        ? 'grid grid-cols-1 gap-1.5'
+        : 'grid grid-cols-2 gap-1.5';
+    }
+
+    if (!allowed[cartPayment]) {
+      cartPayment = 'UPI';
+    }
+    ['UPI', 'Cash'].forEach(p => {
+      const btn = document.getElementById(`pay-${p}`);
+      if (!btn) return;
+      btn.className = (p === cartPayment ? 'py-2 rounded-xl border text-xs font-bold transition border-amber-500 bg-amber-50 text-amber-900' : 'py-2 rounded-xl border text-xs font-bold transition border-stone-200 bg-white text-stone-600') + (allowed[p] ? '' : ' hidden');
+    });
+  }
+
+  window.setCartPayment = function (m) {
+    const pm = API.getState().settings.buyer_payment_methods || { upi: true, cash: true };
+    if (m !== 'UPI' && m !== 'Cash') m = 'UPI';
+    if (m === 'Cash' && pm.cash === false) m = 'UPI';
+    cartPayment = m;
+    syncPaymentMethodsVisibility();
+  };
+
+  window.appendOrderNote = function (snippet) {
+    const inp = document.getElementById('cart-order-note');
+    const cur = inp.value.trim();
+    if (!cur) inp.value = snippet;
+    else if (!cur.toLowerCase().includes(snippet.toLowerCase())) inp.value = `${cur}, ${snippet}`;
+  };
+
+  window.applyCouponCode = function () {
+    const code = document.getElementById('cart-coupon-input').value.trim().toUpperCase();
+    const statusEl = document.getElementById('cart-coupon-status');
+    const coupons = API.getState().settings.coupons || [];
+    const found = coupons.find(c => c.active !== false && String(c.code).toUpperCase() === code);
+
+    if (!found) {
+      appliedCoupon = null;
+      statusEl.textContent = 'Invalid or expired promo code';
+      statusEl.className = 'text-[11px] font-bold text-rose-600 block';
+      renderCart();
+      return;
+    }
+
+    appliedCoupon = found;
+    statusEl.textContent = `✅ Applied ${found.code} (${found.type === 'percent' ? `${found.value}% OFF` : `₹${found.value} OFF`})`;
+    statusEl.className = 'text-[11px] font-bold text-emerald-700 block';
+    renderCart();
+  };
+
+  window.scrollToOrderTray = function () {
+    document.getElementById('buyer-order-tray-panel').scrollIntoView({ behavior: 'smooth' });
+  };
+
+  function computeTrayTotals(subtotal) {
+    let discountAmount = 0;
+    if (activeComboOffer && subtotal > 0) {
+      const allComboItemsPresent = (activeComboOffer.itemIds || []).every(cid => cart.some(c => String(c.itemId) === String(cid) && c.qty >= 1));
+      if (allComboItemsPresent) discountAmount += Number(activeComboOffer.savings || 0);
+      else activeComboOffer = null;
+    }
+    if (appliedCoupon && subtotal > 0) {
+      if (appliedCoupon.type === 'percent') discountAmount += Number(((subtotal * Number(appliedCoupon.value)) / 100).toFixed(2));
+      else discountAmount += Number(appliedCoupon.value || 0);
+    }
+    discountAmount = Math.min(subtotal, Number(discountAmount.toFixed(2)));
+    const discountedSub = Math.max(0, Number((subtotal - discountAmount).toFixed(2)));
+    const dCfg = API.getState().settings.delivery_config || {};
+    const baseDelFee = Number(dCfg.feeAmount ?? 25);
+    const freeAbove = Number(dCfg.freeAboveAmount ?? 0);
+    const packagingFee = cartMode === 'Takeaway' ? Number((discountedSub * 0.05).toFixed(2)) : 0;
+    const deliveryFee = cartMode === 'Delivery'
+      ? ((freeAbove > 0 && discountedSub >= freeAbove) ? 0 : baseDelFee)
+      : 0;
+    const combinedFee = Number((packagingFee + deliveryFee).toFixed(2));
+    const grandTotal = Number((discountedSub + combinedFee).toFixed(2));
+    return { subtotal, discountAmount, packagingFee: combinedFee, deliveryFee, grandTotal };
+  }
+
+
+  function renderDesktopEmptyTrayQuickStack() {
+    const box = document.getElementById('buyer-empty-tray-quick-stack');
+    if (!box) return;
+    if (cart.length > 0) {
+      box.innerHTML = '';
+      box.classList.add('hidden');
+      return;
+    }
+    const st = API.getState();
+    const items = st.items || [];
+    const pairings = Array.isArray(st.settings.signature_pairings) ? st.settings.signature_pairings : [];
+    const rows = [];
+
+    pairings.filter(p => p && p.active !== false && Array.isArray(p.itemIds) && p.itemIds.length >= 2).slice(0, 4).forEach(p => {
+      const resolved = p.itemIds.map(id => items.find(i => String(i.id) === String(id))).filter(Boolean);
+      if (resolved.length < 2) return;
+      const regSum = resolved.reduce((s, i) => s + Number(i.price || 0), 0);
+      const customPrice = Number(p.comboPrice || 0);
+      const finalPrice = (customPrice > 0 && customPrice < regSum) ? customPrice : regSum;
+      const savings = Math.max(0, regSum - finalPrice);
+      const soldOut = resolved.some(i => i.stock === 'sold_out');
+      const pPhotos = API.parseItemPhotos(p.photo1 || p.photo2 || '');
+      const thumb = API.isImageUrl(pPhotos[0])
+        ? `<img referrerpolicy="no-referrer" src="${API.escapeHTML(pPhotos[0])}" alt="" class="w-7 h-7 rounded-lg object-cover shrink-0 border border-amber-200" onerror="this.outerHTML='⚡'" />`
+        : `<span class="w-7 h-7 rounded-lg bg-amber-100 flex items-center justify-center text-xs shrink-0">⚡</span>`;
+      rows.push(`
+        <div class="flex items-center justify-between gap-2 p-2 rounded-xl bg-amber-50/70 border border-amber-200/80 text-xs">
+          <div class="flex items-center gap-2 min-w-0">
+            ${thumb}
+            <div class="min-w-0">
+              <div class="font-bold text-stone-900 truncate">${API.escapeHTML(p.title)}</div>
+              <div class="text-[10px] font-mono text-stone-600">₹${finalPrice}${savings > 0 ? ` • Save ₹${savings}` : ''}</div>
+            </div>
+          </div>
+          <button type="button" ${soldOut ? 'disabled' : ''} onclick="addSignatureCombo('${API.escapeHTML(String(p.id))}')"
+            class="px-2.5 py-1 rounded-lg ${soldOut ? 'bg-stone-200 text-stone-400 cursor-not-allowed' : 'bg-amber-600 hover:bg-amber-700 text-white'} text-[11px] font-extrabold shrink-0">
+            ${soldOut ? 'Out' : '1-Tap Add'}
+          </button>
+        </div>
+      `);
+    });
+
+    items.filter(i => i.stock !== 'sold_out').slice(0, Math.max(2, 6 - rows.length)).forEach(it => {
+      const photos = API.parseItemPhotos(it.icon);
+      const thumb = API.isImageUrl(photos[0])
+        ? `<img referrerpolicy="no-referrer" src="${API.escapeHTML(photos[0])}" alt="" class="w-7 h-7 rounded-lg object-cover shrink-0 border border-stone-200" onerror="this.outerHTML='🍽️'" />`
+        : `<span class="w-7 h-7 rounded-lg bg-stone-100 flex items-center justify-center text-xs shrink-0">${API.escapeHTML(photos[0] || '🍽️')}</span>`;
+      rows.push(`
+        <div class="flex items-center justify-between gap-2 p-2 rounded-xl bg-stone-50 border border-stone-200/80 text-xs">
+          <div class="flex items-center gap-2 min-w-0">
+            ${thumb}
+            <div class="min-w-0">
+              <div class="font-bold text-stone-900 truncate">${API.escapeHTML(it.name)}</div>
+              <div class="text-[10px] font-mono text-amber-800 font-bold">₹${Number(it.price || 0)}</div>
+            </div>
+          </div>
+          <button type="button" onclick="addToCart('${API.escapeHTML(String(it.id))}')"
+            class="px-2.5 py-1 rounded-lg bg-stone-900 hover:bg-stone-800 text-white text-[11px] font-extrabold shrink-0">
+            + Add
+          </button>
+        </div>
+      `);
+    });
+
+    if (!rows.length) {
+      box.innerHTML = '';
+      box.classList.add('hidden');
+      return;
+    }
+
+    box.classList.remove('hidden');
+    box.innerHTML = `
+      <div class="flex items-center justify-between">
+        <span class="text-[10px] font-extrabold uppercase tracking-wider text-amber-950">⚡ Quick Add &amp; Combos</span>
+        <span class="text-[10px] text-stone-500">1-Tap</span>
+      </div>
+      <div class="flex flex-col gap-1.5 max-h-60 overflow-y-auto pr-0.5">
+        ${rows.join('')}
+      </div>
+    `;
+  }
+
+  function renderCart() {
+    const buyer = getActiveBuyer();
+    document.getElementById('loyalty-stamp-widget').innerHTML = renderLoyaltyStampCard(buyer);
+
+    const liveItems = API.getState().items;
+    cart = cart.filter(c => {
+      const live = liveItems.find(i => String(i.id) === String(c.itemId));
+      if (!live || live.stock === 'sold_out') return false;
+      c.price = Number(live.price);
+      c.name = live.name;
+      return true;
+    });
+
+    const list = document.getElementById('cart-items-list');
+    const clearBtn = document.getElementById('btn-clear-cart');
+    const placeBtn = document.getElementById('btn-place-order');
+    const feeEl = document.getElementById('cart-packaging-fee');
+    const mobileBar = document.getElementById('mobile-floating-cart-bar');
+
+    if (!cart.length) {
+      clearBtn.classList.add('hidden');
+      placeBtn.disabled = true;
+      mobileBar.classList.add('hidden');
+      document.getElementById('cart-total-qty').textContent = '0';
+      document.getElementById('cart-subtotal').textContent = '₹0.00';
+      document.getElementById('cart-discount-row').classList.add('hidden');
+      feeEl.textContent = '₹0.00 / Free';
+      document.getElementById('cart-grand-total').textContent = '₹0.00';
+      list.innerHTML = `<div class="py-6 text-center text-xs text-stone-400">Your tray is empty. Tap + Add on menu items.</div>`;
+      renderDesktopEmptyTrayQuickStack();
+      return;
+    }
+
+    clearBtn.classList.remove('hidden');
+    placeBtn.disabled = false;
+    mobileBar.classList.remove('hidden');
+
+    let totalQty = 0, rawSub = 0;
+    list.innerHTML = cart.map(c => {
+      totalQty += c.qty;
+      rawSub += c.price * c.qty;
+      return `
+        <div class="flex items-center justify-between gap-2 bg-stone-50 p-2 rounded-xl border border-stone-200/80 text-xs">
+          <div class="min-w-0 flex-1">
+            <div class="font-bold text-stone-800 truncate">${API.escapeHTML(c.name)}</div>
+            <div class="font-mono text-[11px] text-stone-500">₹${c.price} × ${c.qty} = ₹${c.price * c.qty}</div>
+          </div>
+          <div class="flex items-center gap-1 shrink-0">
+            <button onclick="updateCartQty('${c.itemId}', -1)" class="w-6 h-6 rounded-lg bg-white border border-stone-200 font-bold">−</button>
+            <span class="font-mono font-bold w-4 text-center">${c.qty}</span>
+            <button onclick="updateCartQty('${c.itemId}', 1)" class="w-6 h-6 rounded-lg bg-amber-600 text-white font-bold">+</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    const { subtotal, discountAmount, packagingFee, grandTotal } = computeTrayTotals(rawSub);
+
+    document.getElementById('cart-total-qty').textContent = totalQty;
+    document.getElementById('cart-subtotal').textContent = `₹${subtotal.toFixed(2)}`;
+    if (discountAmount > 0) {
+      document.getElementById('cart-discount-row').classList.remove('hidden');
+      document.getElementById('cart-discount-amount').textContent = `-₹${discountAmount.toFixed(2)}`;
+    } else {
+      document.getElementById('cart-discount-row').classList.add('hidden');
+    }
+    feeEl.textContent = packagingFee > 0 ? `₹${packagingFee.toFixed(2)}` : '₹0.00 / Free';
+    document.getElementById('cart-grand-total').textContent = `₹${grandTotal.toFixed(2)}`;
+    document.getElementById('mobile-cart-summary').textContent = `${totalQty} Item(s) • ₹${grandTotal.toFixed(2)}`;
+    renderDesktopEmptyTrayQuickStack();
+  }
+
+  let lastOrderGuard = { key: '', ts: 0 };
+
+  window.placeOrder = async function () {
+    if (!cart.length) return;
+    const activeBuyer = getActiveBuyer();
+    const buyerName = document.getElementById('cart-customer-name').value.trim();
+    const rawPhone = document.getElementById('cart-customer-phone').value.trim() || (activeBuyer ? activeBuyer.phone : '');
+    const buyerPhone = normalizePhone10(rawPhone);
+    const tableNo = document.getElementById('cart-table-no').value.trim();
+    const address = document.getElementById('cart-delivery-address').value.trim();
+    const note = document.getElementById('cart-order-note').value.trim();
+
+    if (!buyerName) {
+      showToast('Please enter your name before placing order', 'error');
+      document.getElementById('cart-customer-name').focus();
+      return;
+    }
+    if (buyerPhone.length !== 10) {
+      showToast('Please enter a valid 10-digit phone number', 'error');
+      document.getElementById('cart-customer-phone').focus();
+      return;
+    }
+    if (cartMode === 'Delivery') {
+      if (!activeBuyer) {
+        showToast('Please Login first for Delivery orders', 'error');
+        openBuyerLoginModal();
+        return;
+      }
+      if (!address) {
+        showToast('Please enter delivery address', 'error');
+        document.getElementById('cart-delivery-address').focus();
+        return;
+      }
+    }
+
+    const guardKey = `${buyerPhone}::${buyerName.toLowerCase()}::${cartMode}`;
+    const nowTs = Date.now();
+    if (lastOrderGuard.key === guardKey && (nowTs - lastOrderGuard.ts) < 30000) {
+      const remSec = Math.ceil((30000 - (nowTs - lastOrderGuard.ts)) / 1000);
+      showToast(`Duplicate order blocked: wait ${remSec}s before placing again`, 'error');
+      return;
+    }
+
+    const totalQty = cart.reduce((s, i) => s + i.qty, 0);
+    const rawSub = cart.reduce((s, i) => s + i.price * i.qty, 0);
+    const { subtotal, discountAmount, packagingFee, grandTotal } = computeTrayTotals(rawSub);
+
+    const orderPayload = {
+      id: 'ORD-' + Date.now().toString().slice(-6),
+      source: 'Online',
+      date: API.getLocalISODate(0),
+      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }),
+      mode: cartMode,
+      items: cart.map(c => ({ ...c })),
+      totalQty,
+      subtotal,
+      packagingFee,
+      deliveryFee: computeTrayTotals(rawSub).deliveryFee || 0,
+      discountAmount,
+      couponCode: [appliedCoupon ? appliedCoupon.code : '', activeComboOffer ? 'COMBO' : ''].filter(Boolean).join('+'),
+      totalAmount: grandTotal,
+      paymentMethod: cartPayment,
+      status: (cartPayment === 'UPI' && (API.getState().settings.payment_gateway_config?.enabled) && (API.getState().settings.payment_gateway_config?.provider !== 'Direct UPI Only')) ? 'Awaiting Payment' : 'Pending',
+      note,
+      buyerName,
+      buyerPhone,
+      accountType: activeBuyer?.accountType || 'Public',
+      gstin: activeBuyer?.accountType === 'B2B' ? (activeBuyer.gstin || '') : '',
+      businessName: activeBuyer?.accountType === 'B2B' ? (activeBuyer.businessName || '') : '',
+      address: cartMode === 'Delivery' ? address : '',
+      tableNo: cartMode === 'Dine-In' ? tableNo : ''
+    };
+
+    const latestStPre = API.getState();
+    const gwPre = latestStPre.settings.payment_gateway_config || {};
+    const isOnlinePayPre = cartPayment === 'UPI';
+    const needsGateway = Boolean(gwPre.enabled && gwPre.provider && gwPre.provider !== 'Direct UPI Only' && isOnlinePayPre);
+
+    const optRes = (typeof API.pushMutationBackground === 'function')
+      ? API.pushMutationBackground('createOrder', { order: orderPayload })
+      : await API.pushMutation('createOrder', { order: orderPayload });
+    const created = (optRes && optRes.result) || orderPayload;
+
+    lastOrderGuard = { key: guardKey, ts: Date.now() };
+    localStorage.setItem(K.PERSONAL_PIN, JSON.stringify({ token: String(created.token), note: note || `${cartMode} • ${cartPayment}` }));
+    rememberToken(created.token);
+
+    cart = [];
+    appliedCoupon = null;
+    activeComboOffer = null;
+    document.getElementById('cart-coupon-input').value = '';
+    document.getElementById('cart-coupon-status').classList.add('hidden');
+    renderBuyerMenu();
+    renderCart();
+    renderPersonalPin();
+    openReceiptModal(created);
+    showToast(`Order placed! Token #${created.token}`, 'success');
+
+    if (needsGateway) {
+      try {
+        await launchGatewayCheckoutForOrder(created);
+      } catch (gwErr) {
+        console.warn('[Gateway Launch Warning]:', gwErr);
+      }
+    }
+  };
+
+  function openReceiptModal(order) {
+    lastReceiptOrder = order;
+    const st = API.getState();
+    const cafeName = st.settings.header_cms?.cafeName || 'DAILY2KART';
+    const upi = st.settings.upi_config || { upiId: 'chaiandcrumb@upi', payeeName: cafeName };
+    const upiLink = `upi://pay?pa=${encodeURIComponent(upi.upiId)}&pn=${encodeURIComponent(upi.payeeName || cafeName)}&am=${Number(order.totalAmount).toFixed(2)}&cu=INR`;
+    const qrApiUrl = `https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(upiLink)}`;
+
+    lastReceiptToken = order.token;
+    lastReceiptText = [
+      `${cafeName.toUpperCase()} — TOKEN #${order.token}`,
+      `Order ID: ${order.id} | ${order.date} ${order.time}`,
+      `Customer: ${order.buyerName} | Mode: ${order.mode}`,
+      order.accountType === 'B2B' ? `B2B GSTIN: ${order.gstin || ''}` : '',
+      '----------------------------------------',
+      ...(order.items || []).map(i => `${i.qty}x ${i.name} - ₹${(i.price * i.qty).toFixed(2)}`),
+      '----------------------------------------',
+      `Grand Total (${order.paymentMethod}): ₹${Number(order.totalAmount).toFixed(2)}`
+    ].filter(Boolean).join('\n');
+
+    document.getElementById('receipt-printable').innerHTML = `
+      <div class="text-center border-b border-dashed border-stone-300 pb-3">
+        <div class="font-extrabold text-sm">${API.escapeHTML(cafeName)}</div>
+        <div class="mt-2 inline-block px-4 py-1.5 rounded-xl bg-stone-900 text-amber-400 font-extrabold text-xl">
+          TOKEN #${order.token}
+        </div>
+      </div>
+      <div class="text-[11px] space-y-0.5">
+        <div class="flex justify-between"><span>Customer:</span><strong>${API.escapeHTML(order.buyerName)}</strong></div>
+        ${order.accountType === 'B2B' ? `<div class="flex justify-between"><span>B2B GSTIN:</span><strong>${API.escapeHTML(order.gstin || '')}</strong></div>` : ''}
+        <div class="flex justify-between"><span>Mode:</span><strong>${API.escapeHTML(order.mode)} ${order.tableNo ? `(${API.escapeHTML(order.tableNo)})` : ''}</strong></div>
+        ${order.address ? `<div><span>Address:</span> ${API.escapeHTML(order.address)}</div>` : ''}
+      </div>
+      <div class="border-y border-dashed border-stone-300 py-2 space-y-1 text-[11px]">
+        ${(order.items || []).map(i => `<div class="flex justify-between"><span>${i.qty} × ${API.escapeHTML(i.name)}</span><strong>₹${(i.price * i.qty).toFixed(2)}</strong></div>`).join('')}
+      </div>
+      <div class="flex justify-between text-sm font-extrabold">
+        <span>TOTAL (${API.escapeHTML(order.paymentMethod)})</span>
+        <span>₹${Number(order.totalAmount).toFixed(2)}</span>
+      </div>
+      ${(() => {
+        const gw = st.settings.payment_gateway_config || {};
+        const showGw = gw.enabled && gw.provider && gw.provider !== 'Direct UPI Only' && order.paymentMethod === 'UPI';
+        return showGw ? `
+          <div class="pt-2.5 border-t border-dashed border-stone-300 text-center space-y-2 no-print">
+            <div class="text-[10px] font-extrabold text-sky-900">🏦 ${API.escapeHTML(gw.provider)} (${API.escapeHTML(gw.mode || 'Live')}) • Pay ₹${Number(order.totalAmount).toFixed(2)}</div>
+            <div class="text-[10px] text-stone-600 bg-sky-50 border border-sky-200 rounded-lg px-2 py-1">Enter <strong>₹${Number(order.totalAmount).toFixed(2)}</strong> &amp; Phone <strong>${API.escapeHTML(order.buyerPhone || '')}</strong> on Cashfree form</div>
+            <div class="grid grid-cols-2 gap-2">
+              <button type="button" id="btn-launch-gw-checkout" onclick="retryGatewayCheckoutFromReceipt()" class="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow-sm">${API.escapeHTML(gw.buttonLabel || 'Pay Online via Gateway')} →</button>
+              <button type="button" onclick="cancelGatewayPaymentPopup('${API.escapeHTML(String(order.id))}', '${API.escapeHTML(String(order.token || ''))}')" class="py-2.5 px-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 text-xs font-extrabold">✕ Cancel</button>
+            </div>
+          </div>
+        ` : '';
+      })()}
+    `;
+    const gwCfg = st.settings.payment_gateway_config || {};
+    const isGwPendingModal = gwCfg.enabled && gwCfg.provider && gwCfg.provider !== 'Direct UPI Only' && order.paymentMethod === 'UPI';
+    const cashActionsEl = document.getElementById('receipt-cash-actions');
+    if (cashActionsEl) {
+      cashActionsEl.classList.toggle('hidden', Boolean(isGwPendingModal));
+    }
+    openModal('modal-receipt');
+  }
+
+
+
+  function renderBuyerProfileHeader() {
+    const slot = document.getElementById('buyer-profile-slot');
+    const badge = document.getElementById('cart-buyer-badge');
+    const buyer = getActiveBuyer();
+
+    if (!buyer) {
+      slot.innerHTML = `<button onclick="openBuyerLoginModal()" class="px-3 py-1.5 rounded-xl bg-amber-400/20 hover:bg-amber-400/30 text-amber-100 border border-amber-300/30 text-xs font-bold">👤 Login</button>`;
+      badge.textContent = 'Ordering as Guest (Public)';
+    } else {
+      const isB2B = buyer.accountType === 'B2B';
+      slot.innerHTML = `<button onclick="openBuyerProfileModal()" class="px-3 py-1.5 rounded-xl ${isB2B ? 'bg-indigo-500/30 text-indigo-100 border-indigo-300/40' : 'bg-emerald-500/25 text-emerald-200 border-emerald-400/35'} border text-xs font-bold">👤 ${API.escapeHTML(buyer.name)} ${isB2B ? '• B2B' : ''}</button>`;
+      badge.innerHTML = `Signed in as <strong>${API.escapeHTML(buyer.name)}</strong> (${isB2B ? `B2B • ${API.escapeHTML(buyer.gstin || '')}` : 'Public'})`;
+    }
+  }
+
+  window.openBuyerLoginModal = function () { document.getElementById('buyer-login-error').textContent = ''; openModal('modal-buyer-login'); };
+
+  window.submitBuyerLogin = async function () {
+    const phone = normalizePhone10(document.getElementById('buyer-login-phone').value);
+    const name = document.getElementById('buyer-login-name').value.trim();
+    const pin = document.getElementById('buyer-login-pin').value.trim();
+    const err = document.getElementById('buyer-login-error');
+
+    if (phone.length < 8 || !name || !/^\d{4}$/.test(pin)) {
+      err.textContent = 'Enter valid phone, name, and 4-digit PIN.';
+      return;
+    }
+
+    const db = getBuyersDB();
+    let buyer = db[phone];
+    if (buyer && buyer.pin !== pin) { err.textContent = 'Incorrect PIN for this phone number.'; return; }
+    if (!buyer) {
+      buyer = { phone, name, pin, accountType: 'Public', gstin: '', businessName: '', favorites: [], prefs: { mode: 'Dine-In', payment: 'UPI', address: '', note: '' } };
+    } else {
+      buyer.name = name;
+      if (!buyer.accountType) buyer.accountType = 'Public';
+    }
+
+    db[phone] = buyer;
+    setBuyersDB(db);
+    localStorage.setItem(K.ACTIVE_BUYER, phone);
+    sessionStorage.setItem(K.ACTIVE_BUYER, phone);
+
+    applyBuyerPrefsToTray(buyer);
+    closeModal('modal-buyer-login');
+    syncBuyerUI();
+    showToast(`Welcome, ${buyer.name} (Public Account)!`, 'success');
+    if (typeof API.pushMutationBackground === 'function') {
+      API.pushMutationBackground('upsertBuyer', { buyer });
+    } else {
+      API.pushMutation('upsertBuyer', { buyer });
+    }
+  };
+
+  function applyBuyerPrefsToTray(buyer) {
+    if (!buyer) return;
+    document.getElementById('cart-customer-name').value = buyer.name || '';
+    document.getElementById('cart-customer-phone').value = buyer.phone || '';
+    if (buyer.prefs?.mode) setCartMode(buyer.prefs.mode);
+    if (buyer.prefs?.payment) setCartPayment(buyer.prefs.payment);
+    if (buyer.prefs?.address) {
+      document.getElementById('cart-table-no').value = buyer.prefs.address;
+      document.getElementById('cart-delivery-address').value = buyer.prefs.address;
+    }
+    if (buyer.prefs?.note) document.getElementById('cart-order-note').value = buyer.prefs.note;
+  }
+
+  window.toggleFavorite = async function (itemId) {
+    const buyer = getActiveBuyer();
+    if (!buyer) { openBuyerLoginModal(); return; }
+    const db = getBuyersDB();
+    const set = new Set((buyer.favorites || []).map(String));
+    if (set.has(String(itemId))) set.delete(String(itemId));
+    else set.add(String(itemId));
+    buyer.favorites = Array.from(set);
+    db[buyer.phone] = buyer;
+    setBuyersDB(db);
+    await API.pushMutation('upsertBuyer', { buyer });
+    renderBuyerMenu();
+  };
+
+  let draftB2BState = null;
+
+  window.openB2BGstinPopup = function () {
+    const buyer = getActiveBuyer();
+    document.getElementById('b2b-popup-error').textContent = '';
+    document.getElementById('profile-b2b-gstin-input').value = (draftB2BState ? draftB2BState.gstin : buyer?.gstin) || '';
+    document.getElementById('profile-b2b-business-name').value = (draftB2BState ? draftB2BState.businessName : buyer?.businessName) || '';
+    openModal('modal-b2b-gstin');
+  };
+
+  window.confirmB2BGstinPopupOk = function () {
+    const gstin = document.getElementById('profile-b2b-gstin-input').value.trim().toUpperCase();
+    const businessName = document.getElementById('profile-b2b-business-name').value.trim();
+    const errEl = document.getElementById('b2b-popup-error');
+
+    if (!/^[0-9A-Z]{15}$/.test(gstin)) {
+      errEl.textContent = 'Enter a valid 15-character GSTIN number.';
+      return;
+    }
+
+    draftB2BState = { accountType: 'B2B', gstin, businessName };
+    closeModal('modal-b2b-gstin');
+    updateProfileAccountBadge({ accountType: 'B2B', gstin, businessName }, true);
+    showToast('GSTIN verified (OK). Now click "Save Profile" to save!', 'info');
+  };
+
+  window.revertToPublicAccount = function () {
+    draftB2BState = { accountType: 'Public', gstin: '', businessName: '' };
+    updateProfileAccountBadge(draftB2BState, true);
+    showToast('Set to Public. Click "Save Profile" to confirm.', 'info');
+  };
+
+  function updateProfileAccountBadge(buyer, isDraft = false) {
+    const badge = document.getElementById('profile-account-badge');
+    const btn = document.getElementById('btn-toggle-b2b-form');
+    const pubBtn = document.getElementById('btn-switch-public');
+    const summary = document.getElementById('b2b-status-summary');
+    if (!badge || !btn) return;
+    if (buyer.accountType === 'B2B') {
+      badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-indigo-100 text-indigo-800 border border-indigo-300';
+      badge.textContent = `B2B • ${buyer.gstin || ''}${isDraft ? ' (Unsaved)' : ''}`;
+      btn.textContent = 'Edit GSTIN';
+      if (pubBtn) pubBtn.classList.remove('hidden');
+      if (summary) summary.textContent = `B2B GSTIN: ${buyer.gstin || ''}${buyer.businessName ? ` (${buyer.businessName})` : ''}${isDraft ? ' — Click Save Profile below' : ''}`;
+    } else {
+      badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-stone-100 text-stone-700';
+      badge.textContent = 'Public';
+      btn.textContent = 'Convert to B2B';
+      if (pubBtn) pubBtn.classList.add('hidden');
+      if (summary) summary.textContent = 'Default is Public. Click Convert to B2B to enter GSTIN.';
+    }
+  }
+
+  function renderProfileOrdersList() {
+    const buyer = getActiveBuyer();
+    const listEl = document.getElementById('profile-orders-list');
+    if (!buyer || !listEl) return;
+
+    document.getElementById('profile-loyalty-banner').innerHTML = renderLoyaltyStampCard(buyer);
+    const myOrders = getBuyerOrders(buyer);
+
+    listEl.innerHTML = myOrders.length
+      ? myOrders.map(o => {
+          const canRate = o.status === 'Completed' || o.status === 'Delivered';
+          const firstItem = (o.items && o.items[0]) || null;
+          return `
+            <div class="p-3 rounded-2xl bg-stone-50 border border-stone-200 text-xs space-y-2">
+              <div class="flex items-center justify-between font-bold">
+                <span>Token #${o.token} • ${API.escapeHTML(o.date)} ${API.escapeHTML(o.time || '')}</span>
+                ${renderStatusPill(o.status)}
+              </div>
+              <div class="text-stone-700 font-medium">${API.escapeHTML((o.items || []).map(i => `${i.qty}× ${i.name}`).join(', '))}</div>
+              ${renderOrderStepper(o.status, o)}
+              ${renderDeliveryBoyLiveCard(o)}
+              <div class="flex flex-wrap items-center justify-between gap-1.5 pt-1.5 border-t border-stone-200/70">
+                <span class="font-mono font-extrabold text-stone-900">₹${Number(o.totalAmount).toFixed(2)}</span>
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <button type="button" onclick="printSpecificOrderTokenPdf('${o.id}')" class="px-2.5 py-1 rounded-lg bg-stone-900 hover:bg-stone-800 text-white text-[10px] font-bold">🖨️ Print Token PDF</button>
+                  <button type="button" onclick="downloadSpecificOrderTokenPdf('${o.id}')" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold">⬇️ Download PDF</button>
+                  <button type="button" onclick="reorderPastOrder('${o.id}')" class="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold">↻ Reorder</button>
+                </div>
+              </div>
+              ${canRate && firstItem ? `
+                <div class="flex items-center justify-between pt-1 text-[11px]">
+                  <span class="text-stone-500">Rate ${API.escapeHTML(firstItem.name)}:</span>
+                  <div class="flex gap-1">
+                    ${[1, 2, 3, 4, 5].map(stVal => `
+                      <button type="button" onclick="submitItemRating('${firstItem.itemId}', ${stVal})" class="hover:scale-125 transition">⭐</button>
+                    `).join('')}
+                  </div>
+                </div>
+              ` : ''}
+            </div>
+          `;
+        }).join('')
+      : `<div class="text-xs text-stone-400 text-center py-4">No past orders yet for ${API.escapeHTML(buyer.phone)}.</div>`;
+  }
+
+  window.openBuyerProfileModal = function () {
+    const buyer = getActiveBuyer();
+    if (!buyer) return;
+    document.getElementById('profile-modal-name').textContent = buyer.name;
+    document.getElementById('profile-modal-phone').textContent = `📱 ${buyer.phone}`;
+    document.getElementById('profile-b2b-business-name').value = buyer.businessName || '';
+    document.getElementById('profile-b2b-gstin-input').value = buyer.gstin || '';
+    draftB2BState = { accountType: buyer.accountType || 'Public', gstin: buyer.gstin || '', businessName: buyer.businessName || '' };
+    updateProfileAccountBadge(draftB2BState, false);
+
+    document.getElementById('profile-pref-mode').value = buyer.prefs?.mode || 'Dine-In';
+    document.getElementById('profile-pref-payment').value = (buyer.prefs?.payment === 'Cash' ? 'Cash' : 'UPI');
+    document.getElementById('profile-pref-address').value = buyer.prefs?.address || '';
+    document.getElementById('profile-pref-note').value = buyer.prefs?.note || '';
+
+    renderProfileOrdersList();
+    openModal('modal-buyer-profile');
+  };
+
+  window.reorderPastOrder = function (orderId) {
+    const order = API.getState().orders.find(o => String(o.id) === String(orderId));
+    if (!order) return;
+    let added = 0;
+    (order.items || []).forEach(oldItem => {
+      for (let q = 0; q < Number(oldItem.qty || 1); q++) {
+        addToCart(oldItem.itemId, true);
+        added++;
+      }
+    });
+    if (order.mode) setCartMode(order.mode);
+    if (order.paymentMethod) setCartPayment(order.paymentMethod);
+    closeModal('modal-buyer-profile');
+    renderBuyerMenu();
+    renderCart();
+    scrollToOrderTray();
+    if (added > 0) showToast(`Reordered items from Token #${order.token}!`, 'success');
+  };
+
+  window.submitItemRating = async function (itemId, stars) {
+    if (!itemId) return;
+    await API.pushMutation('rateItem', { itemId, stars });
+    renderBuyerMenu();
+    showToast(`Thank you! Rated ${stars} ⭐`, 'success');
+  };
+
+  window.saveBuyerProfileAll = async function () {
+    const buyer = getActiveBuyer();
+    if (!buyer) return;
+    const db = getBuyersDB();
+    if (draftB2BState) {
+      buyer.accountType = draftB2BState.accountType || 'Public';
+      buyer.gstin = buyer.accountType === 'B2B' ? (draftB2BState.gstin || '') : '';
+      buyer.businessName = buyer.accountType === 'B2B' ? (draftB2BState.businessName || '') : '';
+    }
+    buyer.prefs = {
+      mode: document.getElementById('profile-pref-mode').value,
+      payment: document.getElementById('profile-pref-payment').value,
+      address: document.getElementById('profile-pref-address').value.trim(),
+      note: document.getElementById('profile-pref-note').value.trim()
+    };
+    db[buyer.phone] = buyer;
+    setBuyersDB(db);
+    await API.pushMutation('upsertBuyer', { buyer });
+    applyBuyerPrefsToTray(buyer);
+    renderBuyerProfileHeader();
+    closeModal('modal-buyer-profile');
+    showToast('Profile saved & synced!', 'success');
+  };
+
+  window.logoutBuyer = function () {
+    localStorage.removeItem(K.ACTIVE_BUYER);
+    sessionStorage.removeItem(K.ACTIVE_BUYER);
+    localStorage.removeItem(K.PERSONAL_PIN);
+    if (selectedDietary === 'Favorites') selectedDietary = 'All';
+    closeModal('modal-buyer-profile');
+    syncBuyerUI();
+    showToast('Signed out', 'info');
+  };
+
+  function renderStatusPill(status) {
+    const map = {
+      'Pending': 'bg-amber-100 text-amber-800',
+      'Preparing': 'bg-sky-100 text-sky-800',
+      'Ready': 'bg-emerald-100 text-emerald-800',
+      'Out for Delivery': 'bg-purple-100 text-purple-800',
+      'Delivered': 'bg-emerald-200 text-emerald-900',
+      'Completed': 'bg-stone-200 text-stone-800',
+      'Cancelled': 'bg-rose-100 text-rose-700',
+      'Returned': 'bg-orange-100 text-orange-800'
+    };
+    return `<span class="px-2 py-0.5 rounded text-[10px] font-extrabold uppercase ${map[status] || 'bg-stone-100'}">${API.escapeHTML(status)}</span>`;
+  }
+
+  window.openModal = function (id) { document.getElementById(id).classList.remove('hidden'); };
+  window.closeModal = function (id) { document.getElementById(id).classList.add('hidden'); };
+
+  function showToast(msg, type = 'info') {
+    const container = document.getElementById('toast-container');
+    const el = document.createElement('div');
+    const cls = type === 'success' ? 'bg-stone-900 text-white border-emerald-500/50' :
+                type === 'error' ? 'bg-rose-700 text-white border-rose-400' :
+                'bg-stone-800 text-white border-stone-600';
+    el.className = `pointer-events-auto rounded-2xl border px-4 py-3 shadow-xl text-xs font-bold ${cls}`;
+    el.textContent = msg;
+    container.appendChild(el);
+    setTimeout(() => { if (el.parentNode) el.remove(); }, 3000);
+  }
+
+  function syncBuyerUI() {
+    renderBuyerProfileHeader();
+    renderDynamicHeaderAndBanners();
+    renderPinnedNoticeBanner();
+    renderPersonalPin();
+    renderRecentTokenChips();
+    renderSignatureCombos();
+    renderDietaryFilters();
+    renderCategoryTabs();
+    renderBuyerMenu();
+    syncPaymentMethodsVisibility();
+    renderCart();
+    renderDynamicFooter();
+    if (!document.getElementById('token-lookup-result').classList.contains('hidden')) {
+      lookupToken();
+    }
+    if (!document.getElementById('modal-buyer-profile').classList.contains('hidden')) {
+      renderProfileOrdersList();
+    }
+  }
+
+
+  let redirectCountdownTimer = null;
+
+
+  window.retryGatewayCheckoutFromReceipt = async function () {
+    if (!lastReceiptOrder) return;
+    await launchGatewayCheckoutForOrder(lastReceiptOrder);
+  };
+
+  window.launchGatewayCheckoutForOrder = async function (order) {
+    if (!order) return;
+    const st = API.getState();
+    const gw = st.settings.payment_gateway_config || {};
+    if (!gw.enabled || !gw.provider || gw.provider === 'Direct UPI Only') return;
+
+    const baseHomeUrl = `${window.location.origin}${window.location.pathname}`;
+    const returnUrl = `${baseHomeUrl}?gateway_return=1&payment_status=success&orderId=${encodeURIComponent(order.id)}&token=${encodeURIComponent(order.token || '')}`;
+    onGatewayPayLinkOpened(order.id, order.token || '');
+
+    const payBtn = document.getElementById('btn-launch-gw-checkout');
+    if (payBtn) {
+      payBtn.disabled = true;
+      payBtn.textContent = '⏳ Starting ' + gw.provider + ' Checkout...';
+    }
+
+    try {
+      const sessionRes = await API.pushMutation('createPaymentSession', {
+        orderId: order.id,
+        token: order.token || '',
+        amount: Number(order.totalAmount || 0),
+        buyerName: order.buyerName || 'Customer',
+        buyerPhone: order.buyerPhone || '',
+        paymentMethod: order.paymentMethod || 'UPI',
+        returnUrl
+      });
+
+      const payload = (sessionRes && sessionRes.result) || sessionRes || {};
+
+      if (gw.provider === 'Cashfree' && payload.paymentSessionId) {
+        sessionStorage.setItem('cc_pending_gw_order', JSON.stringify({
+          orderId: String(order.id || ''),
+          token: String(order.token || ''),
+          cfOrderId: String(payload.cfOrderId || '')
+        }));
+
+        const directLiveUrl = payload.redirectUrl || payload.checkoutUrl || gw.checkoutUrl || 'https://cfpe.me/nirmalkumarparida';
+        showToast(`Opening Cashfree Payment Page — Enter ₹${Number(order.totalAmount || 0).toFixed(2)} (${order.buyerName || 'Buyer'})`, 'info');
+        window.open(directLiveUrl, '_blank', 'noopener');
+        return;
+      }
+
+      const targetCheckoutUrl = payload.redirectUrl || payload.checkoutUrl || gw.checkoutUrl || 'https://cfpe.me/nirmalkumarparida';
+      if (targetCheckoutUrl) {
+        showToast('Opening Cashfree Live Payment Page (₹' + Number(order.totalAmount || 0).toFixed(2) + ')...', 'info');
+        window.open(targetCheckoutUrl, '_blank', 'noopener');
+        return;
+      }
+      if (payload.error) {
+        showToast(payload.error, 'error');
+      }
+    } finally {
+      if (payBtn) {
+        payBtn.disabled = false;
+        payBtn.textContent = (gw.buttonLabel || 'Pay Online via Gateway') + ' →';
+      }
+    }
+  };
+
+  window.onGatewayPayLinkOpened = function (orderId, token) {
+    sessionStorage.setItem('cc_pending_gw_order', JSON.stringify({ orderId: String(orderId || ''), token: String(token || '') }));
+  };
+
+
+  window.cancelGatewayPaymentPopup = function (orderId = '', token = '') {
+    sessionStorage.removeItem('cc_pending_gw_order');
+    closeModal('modal-receipt');
+    showToast(`Payment cancelled for Token #${token || orderId || 'Order'}`, 'info');
+  };
+
+  window.openOrderHistoryFromRedirect = function () {
+    if (redirectCountdownTimer) {
+      clearInterval(redirectCountdownTimer);
+      redirectCountdownTimer = null;
+    }
+    const banner = document.getElementById('buyer-payment-success-banner');
+    if (banner) banner.classList.add('hidden');
+    closeModal('modal-receipt');
+
+    const buyer = getActiveBuyer();
+    if (buyer) {
+      openBuyerProfileModal();
+    } else {
+      openBuyerLoginModal();
+    }
+  };
+
+  function populateOrderTokenReceiptView(order) {
+    if (!order) return;
+    const cashActionsEl = document.getElementById('receipt-cash-actions');
+    if (cashActionsEl) cashActionsEl.classList.remove('hidden');
+    lastReceiptOrder = order;
+    lastReceiptToken = order.token;
+    const st = API.getState();
+    const cafeName = st.settings.header_cms?.cafeName || 'DAILY2KART';
+    document.getElementById('receipt-printable').innerHTML = `
+      <div class="text-center border-b border-dashed border-stone-300 pb-3">
+        <div class="font-extrabold text-sm">${API.escapeHTML(cafeName)}</div>
+        <div class="mt-2 inline-block px-4 py-1.5 rounded-xl bg-stone-900 text-amber-400 font-extrabold text-xl">
+          TOKEN #${order.token}
+        </div>
+      </div>
+      <div class="text-[11px] space-y-0.5">
+        <div class="flex justify-between"><span>Order ID:</span><strong>${API.escapeHTML(order.id)}</strong></div>
+        <div class="flex justify-between"><span>Date/Time:</span><span>${API.escapeHTML(order.date || '')} ${API.escapeHTML(order.time || '')}</span></div>
+        <div class="flex justify-between"><span>Customer:</span><strong>${API.escapeHTML(order.buyerName || 'Guest')}</strong></div>
+        <div class="flex justify-between"><span>Mode:</span><strong>${API.escapeHTML(order.mode || 'Dine-In')} ${order.tableNo ? `(${API.escapeHTML(order.tableNo)})` : ''}</strong></div>
+        <div class="flex justify-between"><span>Status:</span><strong>${API.escapeHTML(order.status || 'Pending')}</strong></div>
+      </div>
+      <div class="border-y border-dashed border-stone-300 py-2 space-y-1 text-[11px]">
+        ${(order.items || []).map(i => `<div class="flex justify-between"><span>${i.qty} × ${API.escapeHTML(i.name)}</span><strong>₹${(Number(i.price) * Number(i.qty)).toFixed(2)}</strong></div>`).join('')}
+      </div>
+      <div class="flex justify-between text-sm font-extrabold">
+        <span>TOTAL (${API.escapeHTML(order.paymentMethod || 'UPI')})</span>
+        <span>₹${Number(order.totalAmount || 0).toFixed(2)}</span>
+      </div>
+    `;
+  }
+
+  window.printOrderTokenPdf = function () {
+    if (lastReceiptOrder) populateOrderTokenReceiptView(lastReceiptOrder);
+    openModal('modal-receipt');
+    setTimeout(() => window.print(), 120);
+  };
+
+  window.downloadOrderTokenPdf = function () {
+    printOrderTokenPdf();
+    showToast('Use "Save as PDF" in print dialog to download Token PDF', 'info');
+  };
+
+  window.printSpecificOrderTokenPdf = function (orderId) {
+    const order = API.getState().orders.find(o => String(o.id) === String(orderId));
+    if (!order) return;
+    populateOrderTokenReceiptView(order);
+    openModal('modal-receipt');
+    setTimeout(() => window.print(), 120);
+  };
+
+  window.downloadSpecificOrderTokenPdf = function (orderId) {
+    const order = API.getState().orders.find(o => String(o.id) === String(orderId));
+    if (!order) return;
+    populateOrderTokenReceiptView(order);
+    openModal('modal-receipt');
+    setTimeout(() => window.print(), 120);
+    showToast(`Token #${order.token} PDF ready — choose "Save as PDF"`, 'info');
+  };
+
+  window.redirectToOrderHomeNow = function (token = '') {
+    if (redirectCountdownTimer) {
+      clearInterval(redirectCountdownTimer);
+      redirectCountdownTimer = null;
+    }
+    const banner = document.getElementById('buyer-payment-success-banner');
+    if (banner) banner.classList.add('hidden');
+    closeModal('modal-receipt');
+
+    if (token) {
+      localStorage.setItem(K.PERSONAL_PIN, JSON.stringify({
+        token: String(token),
+        note: 'Payment Confirmed • Order Active'
+      }));
+      rememberToken(token);
+      const lookupInp = document.getElementById('token-lookup-input');
+      if (lookupInp) lookupInp.value = String(token);
+      lookupToken();
+      renderPersonalPin();
+    }
+
+    const cleanUrl = `${window.location.origin}${window.location.pathname}`;
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState({}, document.title, cleanUrl);
+    }
+
+    const homeSec = document.getElementById('buyer-storefront-section');
+    if (homeSec) {
+      homeSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  window.triggerPaymentSuccessRedirect = function (orderId = '', token = '') {
+    if (orderId) {
+      const ord = (API.getState().orders || []).find(o => String(o.id) === String(orderId));
+      if (ord && ord.status === 'Awaiting Payment') {
+        if (typeof API.pushMutationBackground === 'function') {
+          API.pushMutationBackground('updateOrderStatus', { orderId: ord.id, status: 'Pending' });
+        } else {
+          API.pushMutation('updateOrderStatus', { orderId: ord.id, status: 'Pending' });
+        }
+      }
+    }
+    closeModal('modal-receipt');
+    let resolvedToken = String(token || '');
+    if (!resolvedToken) {
+      try {
+        const pending = JSON.parse(sessionStorage.getItem('cc_pending_gw_order') || '{}');
+        if (pending.token) resolvedToken = String(pending.token);
+        else if (pending.orderId) {
+          const found = (API.getState().orders || []).find(o => String(o.id) === String(pending.orderId));
+          if (found && found.token) resolvedToken = String(found.token);
+        }
+      } catch (_) {}
+    }
+
+    if (resolvedToken) {
+      localStorage.setItem(K.PERSONAL_PIN, JSON.stringify({
+        token: resolvedToken,
+        note: 'Payment Successful • Tracking Order'
+      }));
+      rememberToken(resolvedToken);
+      const lookupInp = document.getElementById('token-lookup-input');
+      if (lookupInp) lookupInp.value = resolvedToken;
+      lookupToken();
+      renderPersonalPin();
+    }
+
+    sessionStorage.removeItem('cc_pending_gw_order');
+    let secs = 4;
+    const banner = document.getElementById('buyer-payment-success-banner');
+    if (!banner) {
+      redirectToOrderHomeNow(resolvedToken);
+      return;
+    }
+
+    const paintBanner = () => {
+      banner.className = 'bg-emerald-600 text-white border-b border-emerald-700 shadow-md';
+      banner.innerHTML = `
+        <div class="max-w-7xl mx-auto px-3 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="px-2.5 py-1 rounded-lg bg-white/20 text-xs font-extrabold shrink-0">✅ Payment Successful</span>
+            <p class="text-xs sm:text-sm font-bold truncate">
+              ${resolvedToken ? `Token #${API.escapeHTML(resolvedToken)} tracked • ` : ''}Redirecting to Order / Home in <strong>${secs}s</strong>...
+            </p>
+          </div>
+          <button type="button" onclick="openOrderHistoryFromRedirect()" class="px-3.5 py-1.5 rounded-xl bg-white text-emerald-900 hover:bg-emerald-50 text-xs font-extrabold shadow-sm shrink-0">
+            Open Order History Now →
+          </button>
+        </div>
+      `;
+    };
+
+    paintBanner();
+    if (redirectCountdownTimer) clearInterval(redirectCountdownTimer);
+    redirectCountdownTimer = setInterval(() => {
+      secs -= 1;
+      if (secs <= 0) {
+        redirectToOrderHomeNow(resolvedToken);
+      } else {
+        paintBanner();
+      }
+    }, 1000);
+  };
+
+  function checkGatewayReturnParamsOnLoad() {
+    try {
+      const params = new URLSearchParams(window.location.search || '');
+      const status = String(params.get('payment_status') || params.get('status') || '').toLowerCase();
+      const gwReturn = params.get('gateway_return') === '1' || status === 'success' || status === 'paid' || status === 'completed';
+      if (gwReturn) {
+        const orderId = params.get('orderId') || params.get('order_id') || '';
+        const token = params.get('token') || '';
+        const cfOrderId = params.get('cf_order_id') || '';
+        if (cfOrderId) {
+          API.pushMutation('verifyPaymentSession', { cfOrderId, orderId }).catch(() => {});
+        }
+        setTimeout(() => {
+          triggerPaymentSuccessRedirect(orderId, token);
+        }, 150);
+      }
+    } catch (_) {}
+  }
+
+  window.addEventListener('DOMContentLoaded', () => {
+    checkGatewayReturnParamsOnLoad();
+    const buyer = getActiveBuyer();
+    if (buyer) applyBuyerPrefsToTray(buyer);
+
+    API.startAutoSync({
+      role: 'syncBuyer',
+      intervalMs: CFG.BUYER_SYNC_INTERVAL_MS,
+      onUpdate: () => syncBuyerUI(),
+      onStatusChange: (status, detail) => {
+        const pill = document.getElementById('buyer-sync-badge');
+        const txt = document.getElementById('buyer-sync-text');
+        const icon = document.getElementById('buyer-sync-icon');
+        if (!pill || !txt || !icon) return;
+        if (status === 'synced') {
+          pill.className = 'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-900 border border-emerald-300 shadow-sm transition';
+          icon.textContent = '✅';
+          txt.textContent = 'Sheet Synced';
+        } else if (status === 'syncing') {
+          pill.className = 'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-900 border border-amber-300 shadow-sm transition';
+          icon.textContent = '⏳';
+          txt.textContent = 'Syncing...';
+        } else {
+          txt.textContent = detail || 'Live';
+        }
+      }
+    });
+  });
+})();
